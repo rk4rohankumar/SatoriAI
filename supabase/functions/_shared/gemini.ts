@@ -3,6 +3,22 @@ import type { EmitFn, ProviderResult } from './anthropic.ts';
 
 export type { EmitFn, ProviderResult };
 
+const BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+/**
+ * 2.5 Flash burns its whole output budget on hidden "thinking" unless told
+ * not to (returns empty completions for trivial prompts), so Flash gets 0.
+ * 2.5 Pro cannot disable thinking at all — its minimum budget is 128 and
+ * sending 0 is a 400 — so Pro gets a small fixed budget.
+ */
+export function thinkingBudgetFor(model: string): number {
+  return /pro/i.test(model) ? 1024 : 0;
+}
+
+export function maxOutputTokensFor(model: string): number {
+  return /pro/i.test(model) ? 8192 : 2048;
+}
+
 type GeminiContent = { role: string; parts: unknown[] };
 type FunctionCall = { name: string; args: Record<string, unknown> };
 
@@ -40,18 +56,17 @@ export async function runGemini(opts: {
     // forced-final round too — so keep `tools` and disable further calls via
     // toolConfig mode NONE instead of omitting the field.
     const forceFinal = !toolsAllowed && round > 0 && !!tools;
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${opts.model}:streamGenerateContent?alt=sse&key=${opts.apiKey}`;
+    // Key goes in a header, never the query string (proxies/logs would see it).
+    const url = `${BASE}/models/${opts.model}:streamGenerateContent?alt=sse`;
     const res = await fetchFn(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': opts.apiKey },
       body: JSON.stringify({
         contents,
         systemInstruction: opts.system ? { parts: [{ text: opts.system }] } : undefined,
         generationConfig: {
-          maxOutputTokens: 2048,
-          // 2.5 Flash burns its whole budget on hidden "thinking" otherwise,
-          // returning empty completions for trivial prompts.
-          thinkingConfig: { thinkingBudget: 0 },
+          maxOutputTokens: maxOutputTokensFor(opts.model),
+          thinkingConfig: { thinkingBudget: thinkingBudgetFor(opts.model) },
         },
         ...(toolsAllowed
           ? { tools }

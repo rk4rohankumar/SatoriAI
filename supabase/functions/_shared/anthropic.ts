@@ -2,8 +2,19 @@ import type { ToolRegistry } from './tools/registry.ts';
 
 export type EmitFn = (event: Record<string, unknown>) => void;
 export type ProviderResult = { tokensIn: number; tokensOut: number; model: string };
+export type Effort = 'low' | 'medium' | 'high';
 
-type ToolUse = { id: string; name: string; inputJson: string };
+/**
+ * Content blocks of one streamed assistant turn, keyed by stream index so
+ * they can be replayed in order. Thinking blocks (even with empty text —
+ * `display` defaults to omitted on 5.x models) MUST be echoed back unchanged
+ * in the tool round, or the next request is rejected.
+ */
+type Block =
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string }
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; inputJson: string };
 
 export async function runAnthropic(opts: {
   apiKey: string;
@@ -15,6 +26,8 @@ export async function runAnthropic(opts: {
   fetchFn?: typeof fetch;
   deadlineMs?: number;
   maxRounds?: number;
+  effort?: Effort;
+  maxTokens?: number;
 }): Promise<ProviderResult> {
   const fetchFn = opts.fetchFn ?? fetch;
   const deadline = opts.deadlineMs ?? Date.now() + 100_000;
@@ -48,8 +61,10 @@ export async function runAnthropic(opts: {
         model: opts.model,
         system: opts.system || undefined,
         messages,
-        max_tokens: 1024,
+        // Thinking (adaptive, on by default on 5.x) counts toward max_tokens.
+        max_tokens: opts.maxTokens ?? 8192,
         stream: true,
+        ...(opts.effort ? { output_config: { effort: opts.effort } } : {}),
         ...(toolsAllowed
           ? { tools }
           : forceFinal
@@ -66,10 +81,14 @@ export async function runAnthropic(opts: {
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
-    let roundText = '';
     let stopReason = '';
-    const toolUses: ToolUse[] = [];
-    let currentTool: ToolUse | null = null;
+    let refusalReason = '';
+    const blocks = new Map<number, Block>();
+    const blockAt = (idx: number, make: () => Block): Block => {
+      let b = blocks.get(idx);
+      if (!b) { b = make(); blocks.set(idx, b); }
+      return b;
+    };
 
     while (true) {
       const { done, value } = await reader.read();
@@ -88,40 +107,83 @@ export async function runAnthropic(opts: {
           if (!payload) continue;
           try {
             const p = JSON.parse(payload);
+            const idx: number = typeof p.index === 'number' ? p.index : 0;
             if (p.type === 'message_start' && p.message?.usage) {
               tokensIn += p.message.usage.input_tokens ?? 0;
-            } else if (p.type === 'content_block_start' && p.content_block?.type === 'tool_use') {
-              currentTool = { id: p.content_block.id, name: p.content_block.name, inputJson: '' };
-            } else if (p.type === 'content_block_delta') {
-              if (p.delta?.type === 'text_delta' && p.delta.text) {
-                roundText += p.delta.text;
-                opts.emit({ type: 'token', text: p.delta.text });
-              } else if (p.delta?.type === 'input_json_delta' && currentTool) {
-                currentTool.inputJson += p.delta.partial_json ?? '';
+            } else if (p.type === 'content_block_start' && p.content_block) {
+              const cb = p.content_block;
+              if (cb.type === 'tool_use') {
+                blocks.set(idx, { type: 'tool_use', id: cb.id, name: cb.name, inputJson: '' });
+              } else if (cb.type === 'thinking') {
+                blocks.set(idx, { type: 'thinking', thinking: cb.thinking ?? '', signature: cb.signature ?? '' });
+              } else if (cb.type === 'redacted_thinking') {
+                blocks.set(idx, { type: 'redacted_thinking', data: cb.data ?? '' });
+              } else if (cb.type === 'text') {
+                blocks.set(idx, { type: 'text', text: cb.text ?? '' });
               }
-            } else if (p.type === 'content_block_stop' && currentTool) {
-              toolUses.push(currentTool);
-              currentTool = null;
+            } else if (p.type === 'content_block_delta' && p.delta) {
+              const d = p.delta;
+              if (d.type === 'text_delta' && d.text) {
+                const b = blockAt(idx, () => ({ type: 'text', text: '' }));
+                if (b.type === 'text') b.text += d.text;
+                opts.emit({ type: 'token', text: d.text });
+              } else if (d.type === 'input_json_delta') {
+                const b = blocks.get(idx);
+                if (b?.type === 'tool_use') b.inputJson += d.partial_json ?? '';
+              } else if (d.type === 'thinking_delta') {
+                const b = blockAt(idx, () => ({ type: 'thinking', thinking: '', signature: '' }));
+                if (b.type === 'thinking') b.thinking += d.thinking ?? '';
+              } else if (d.type === 'signature_delta') {
+                const b = blockAt(idx, () => ({ type: 'thinking', thinking: '', signature: '' }));
+                if (b.type === 'thinking') b.signature += d.signature ?? '';
+              }
             } else if (p.type === 'message_delta') {
               stopReason = p.delta?.stop_reason ?? stopReason;
+              if (p.delta?.stop_reason === 'refusal') {
+                refusalReason = p.delta?.stop_details?.explanation ?? '';
+              }
               if (p.usage) tokensOut += p.usage.output_tokens ?? 0;
             }
           } catch { /* ignore malformed line */ }
         }
       }
     }
-    // flush tool_use if stream ended without content_block_stop (mocked streams)
-    if (currentTool) toolUses.push(currentTool);
 
+    const ordered = [...blocks.entries()].sort((a, b) => a[0] - b[0]).map(([, b]) => b);
+    const toolUses = ordered.filter((b): b is Extract<Block, { type: 'tool_use' }> => b.type === 'tool_use');
+
+    if (stopReason === 'refusal') {
+      opts.emit({
+        type: 'error',
+        message: refusalReason
+          ? `Declined by safety filter: ${refusalReason}`
+          : 'Declined by safety filter. Try rephrasing.',
+      });
+      return { tokensIn, tokensOut, model: opts.model };
+    }
+    if (stopReason === 'max_tokens') {
+      opts.emit({ type: 'token', text: '\n\n_(Response cut off at length limit.)_' });
+      return { tokensIn, tokensOut, model: opts.model };
+    }
     if (stopReason !== 'tool_use' || toolUses.length === 0) {
       return { tokensIn, tokensOut, model: opts.model };
     }
 
-    // execute tools, append assistant turn + tool results, next round
+    // execute tools, append assistant turn (thinking + text + tool_use, in
+    // stream order) + tool results, next round
     round += 1;
     const assistantContent: unknown[] = [];
-    if (roundText) assistantContent.push({ type: 'text', text: roundText });
     const resultBlocks: unknown[] = [];
+
+    for (const b of ordered) {
+      if (b.type === 'thinking') {
+        assistantContent.push({ type: 'thinking', thinking: b.thinking, signature: b.signature });
+      } else if (b.type === 'redacted_thinking') {
+        assistantContent.push({ type: 'redacted_thinking', data: b.data });
+      } else if (b.type === 'text') {
+        if (b.text) assistantContent.push({ type: 'text', text: b.text });
+      }
+    }
 
     for (const tu of toolUses) {
       let input: Record<string, unknown> = {};
@@ -144,6 +206,7 @@ export async function runAnthropic(opts: {
       resultBlocks.push({
         type: 'tool_result', tool_use_id: tu.id,
         content: result.success ? result.content : `Search failed: ${result.content}. Answer from your own knowledge and mention the search failed.`,
+        ...(result.success ? {} : { is_error: true }),
       });
     }
 

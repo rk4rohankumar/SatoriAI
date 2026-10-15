@@ -29,3 +29,15 @@ Deno.test('empty query returns failure without fetching', async () => {
   const res = await tool.execute({});
   assertEquals(res.success, false);
 });
+
+Deno.test('sends the API key as a Bearer header, not in the body', async () => {
+  let seen: RequestInit | undefined;
+  const f: typeof fetch = (_url, init) => {
+    seen = init;
+    return Promise.resolve(new Response(JSON.stringify({ results: [] }), { status: 200 }));
+  };
+  const tool = createWebSearchTool('tvly-secret', f);
+  await tool.execute({ query: 'q' });
+  assertEquals((seen?.headers as Record<string, string>).Authorization, 'Bearer tvly-secret');
+  assertEquals(JSON.parse(String(seen?.body)).api_key, undefined);
+});

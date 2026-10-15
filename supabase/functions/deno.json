@@ -1,0 +1,11 @@
+{
+  "nodeModulesDir": "none",
+  "compilerOptions": {
+    "lib": ["deno.window"],
+    "strict": true
+  },
+  "tasks": {
+    "test": "deno test --allow-env .",
+    "check": "deno check chat-cloud/index.ts ingest-doc/index.ts retrieve/index.ts"
+  }
+}

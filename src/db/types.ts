@@ -250,10 +250,26 @@ export type Database = {
         Returns: {
           content: string
           document_id: string
+          filename: string
           id: string
           idx: number
           similarity: number
         }[]
+      }
+      record_cloud_usage: {
+        Args: {
+          p_tokens_in: number
+          p_tokens_out: number
+          p_user: string
+        }
+        Returns: undefined
+      }
+      reserve_cloud_call: {
+        Args: {
+          p_cap: number
+          p_user: string
+        }
+        Returns: boolean
       }
     }
     Enums: {

@@ -146,3 +146,45 @@ Deno.test('forced-final request after maxRounds still sends tools + toolConfig m
   assertEquals(Array.isArray(calls[2].tools), true);
   assertEquals(calls[2].toolConfig, { functionCallingConfig: { mode: 'NONE' } });
 });
+
+// ── request shape: key placement + per-model thinking config ───────────────
+import { maxOutputTokensFor, thinkingBudgetFor } from './gemini.ts';
+
+function capturingInit(responses: Response[], seen: { url: string; init: RequestInit }[]): typeof fetch {
+  let i = 0;
+  return (url, init?: RequestInit) => {
+    seen.push({ url: String(url), init: init ?? {} });
+    return Promise.resolve(responses[i++]);
+  };
+}
+
+Deno.test('API key travels in x-goog-api-key header, never in the URL', async () => {
+  const seen: { url: string; init: RequestInit }[] = [];
+  await runGemini({
+    apiKey: 'SECRET', model: 'gemini-2.5-flash', system: undefined,
+    messages: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    registry: new ToolRegistry(), emit: () => {},
+    fetchFn: capturingInit([sseResponse(G_TEXT)], seen),
+  });
+  assertEquals(seen[0].url.includes('SECRET'), false);
+  assertEquals(seen[0].url.includes('key='), false);
+  assertEquals((seen[0].init.headers as Record<string, string>)['x-goog-api-key'], 'SECRET');
+});
+
+Deno.test('thinking budget: Flash disables (0), Pro cannot disable so gets a small budget', async () => {
+  assertEquals(thinkingBudgetFor('gemini-2.5-flash'), 0);
+  assertEquals(thinkingBudgetFor('gemini-2.5-pro'), 1024);
+  assertEquals(maxOutputTokensFor('gemini-2.5-pro') > maxOutputTokensFor('gemini-2.5-flash'), true);
+
+  for (const model of ['gemini-2.5-flash', 'gemini-2.5-pro']) {
+    const calls: Record<string, unknown>[] = [];
+    await runGemini({
+      apiKey: 'k', model, system: undefined,
+      messages: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      registry: new ToolRegistry(), emit: () => {},
+      fetchFn: scriptedFetchCapturing([sseResponse(G_TEXT)], calls),
+    });
+    const gc = calls[0].generationConfig as { thinkingConfig: { thinkingBudget: number } };
+    assertEquals(gc.thinkingConfig.thinkingBudget, thinkingBudgetFor(model));
+  }
+});

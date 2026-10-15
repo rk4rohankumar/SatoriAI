@@ -3,22 +3,25 @@ import { authenticate } from '../_shared/auth.ts';
 import { corsHeaders } from '../_shared/cors.ts';
 import { ToolRegistry } from '../_shared/tools/registry.ts';
 import { createWebSearchTool } from '../_shared/tools/tavily.ts';
-import { runAnthropic } from '../_shared/anthropic.ts';
+import { runAnthropic, type Effort } from '../_shared/anthropic.ts';
 import { runGemini } from '../_shared/gemini.ts';
-
-type ChatMessage = { role: 'user' | 'assistant' | 'system'; content: string };
-
-type Body = {
-  conversation_id: string;
-  messages: ChatMessage[];
-  rag_context: string | null;
-  provider?: 'anthropic' | 'gemini';
-};
+import { embedQuery } from '../_shared/embed.ts';
+import {
+  type Body,
+  MODELS,
+  RAG_MIN_SIMILARITY,
+  RAG_TOP_K,
+  buildSystem,
+  formatRagContext,
+  isHardRequest,
+  parseBody,
+  toAnthropicMessages,
+  toGeminiContents,
+} from './lib.ts';
 
 const ANTHROPIC_KEY = Deno.env.get('ANTHROPIC_API_KEY');
 const GOOGLE_KEY = Deno.env.get('GOOGLE_API_KEY');
 const TAVILY_KEY = Deno.env.get('TAVILY_API_KEY');
-
 const SOFT_DAILY_CAP = parseInt(Deno.env.get('SOFT_DAILY_CAP') ?? '100', 10);
 
 const registry = new ToolRegistry();
@@ -28,45 +31,61 @@ function sseEncode(obj: unknown): Uint8Array {
   return new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`);
 }
 
-// ─────────────────────────────── helpers ───────────────────────────────────
-function isHardRequest(body: Body): boolean {
-  const lastUser = [...body.messages].reverse().find((m) => m.role === 'user');
-  return (lastUser?.content?.length ?? 0) > 600 || !!body.rag_context;
+function jsonResponse(status: number, obj: unknown): Response {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  });
 }
 
-function pickAnthropicModel(body: Body): string {
-  return isHardRequest(body) ? 'claude-sonnet-4-6' : 'claude-haiku-4-5-20251001';
-}
+// ─────────────────────────────── retrieval ─────────────────────────────────
+/**
+ * Server-side RAG: embed the latest user message, pull the caller's top
+ * chunks via match_chunks. Emits tool_call/tool_result so the client can show
+ * a "Searched library" chip. Failures degrade to "no context" rather than
+ * failing the whole chat.
+ */
+async function retrieveContext(
+  adminClient: any,
+  userId: string,
+  query: string,
+  emit: (e: Record<string, unknown>) => void,
+): Promise<string | null> {
+  const { count } = await adminClient
+    .from('documents')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('status', 'ready');
+  if (!count) return null;
 
-function pickGeminiModel(body: Body): string {
-  return isHardRequest(body) ? 'gemini-2.5-pro' : 'gemini-2.5-flash';
-}
-
-function buildSystem(body: Body): string {
-  let system =
-    (body.messages.find((m) => m.role === 'system')?.content ?? '') +
-    (body.rag_context ? `\n\nRelevant context (cite if used):\n${body.rag_context}` : '');
-  if (registry.size > 0) {
-    system += '\n\nIf a web search fails, answer from your own knowledge and say the search failed.';
+  const id = 'lib_1';
+  emit({ type: 'tool_call', id, name: 'library_search', query });
+  try {
+    const embedding = await embedQuery(query);
+    const { data, error } = await adminClient.rpc('match_chunks', {
+      query_embedding: embedding,
+      match_user_id: userId,
+      match_count: RAG_TOP_K,
+      filter_document_ids: null,
+    });
+    if (error) throw new Error(error.message);
+    const rows = ((data ?? []) as any[]).filter((r) => (r.similarity ?? 0) >= RAG_MIN_SIMILARITY);
+    const files = [...new Set(rows.map((r) => String(r.filename)))];
+    emit({
+      type: 'tool_result', id, count: rows.length, domains: files,
+      results: rows.map((r) => ({ title: String(r.filename), url: `library://${r.document_id}#${r.idx}` })),
+    });
+    return rows.length ? formatRagContext(rows) : null;
+  } catch (e) {
+    emit({
+      type: 'tool_result', id, count: 0, domains: [], results: [],
+      error: e instanceof Error ? e.message : String(e),
+    });
+    return null;
   }
-  return system;
 }
 
-function toAnthropicMessages(body: Body): { role: string; content: unknown }[] {
-  return body.messages
-    .filter((m) => m.role !== 'system')
-    .map((m) => ({ role: m.role, content: m.content }));
-}
-
-function toGeminiContents(body: Body): { role: string; parts: unknown[] }[] {
-  return body.messages
-    .filter((m) => m.role !== 'system')
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
-}
-
+// ─────────────────────────────── handler ───────────────────────────────────
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -74,86 +93,75 @@ Deno.serve(async (req) => {
   try {
     caller = await authenticate(req);
   } catch (e) {
-    return new Response(JSON.stringify({ error: String(e) }), {
-      status: 401,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
+    return jsonResponse(401, { error: String(e) });
   }
 
-  const body = (await req.json()) as Body;
-  const provider = body.provider ?? 'anthropic';
-
-  // ── soft daily cap ────────────────────────────────────────────────────────
-  const today = new Date().toISOString().slice(0, 10);
-  const { data: usage } = await caller.adminClient
-    .from('usage_daily')
-    .select('cloud_msgs')
-    .eq('user_id', caller.userId)
-    .eq('day', today)
-    .maybeSingle();
-  if (usage && usage.cloud_msgs >= SOFT_DAILY_CAP) {
-    return new Response(
-      JSON.stringify({ error: `daily cloud cap reached (${SOFT_DAILY_CAP})` }),
-      { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
-    );
+  let body: Body;
+  try {
+    body = parseBody(await req.json());
+  } catch (e) {
+    return jsonResponse(400, { error: e instanceof Error ? e.message : String(e) });
   }
+
+  if (body.provider === 'anthropic' && !ANTHROPIC_KEY) return jsonResponse(503, { error: 'ANTHROPIC_API_KEY not set' });
+  if (body.provider === 'gemini' && !GOOGLE_KEY) return jsonResponse(503, { error: 'GOOGLE_API_KEY not set' });
+
+  // ── daily cap: one atomic increment-if-under-cap ─────────────────────────
+  const { data: allowed, error: capErr } = await caller.adminClient.rpc('reserve_cloud_call', {
+    p_user: caller.userId,
+    p_cap: SOFT_DAILY_CAP,
+  });
+  if (capErr) return jsonResponse(500, { error: `usage check failed: ${capErr.message}` });
+  if (allowed === false) return jsonResponse(429, { error: `daily cloud cap reached (${SOFT_DAILY_CAP})` });
 
   const stream = new ReadableStream({
     async start(controller) {
       let tokensIn = 0;
       let tokensOut = 0;
       let model = '';
-
       const emit = (event: Record<string, unknown>) => controller.enqueue(sseEncode(event));
       const deadlineMs = Date.now() + 100_000;
 
       try {
-        if (provider === 'anthropic') {
-          if (!ANTHROPIC_KEY) throw new Error('ANTHROPIC_API_KEY not set');
+        const lastUser = body.messages[body.messages.length - 1].content;
+        const ragContext = body.use_library
+          ? await retrieveContext(caller.adminClient, caller.userId, lastUser, emit)
+          : null;
+        const hard = isHardRequest(body.messages, ragContext);
+        const system = buildSystem(ragContext, registry.size > 0);
+        const effort: Effort = hard ? 'medium' : 'low';
+
+        if (body.provider === 'anthropic') {
           ({ tokensIn, tokensOut, model } = await runAnthropic({
-            apiKey: ANTHROPIC_KEY,
-            model: pickAnthropicModel(body),
-            system: buildSystem(body),
-            messages: toAnthropicMessages(body),
+            apiKey: ANTHROPIC_KEY!,
+            model: hard ? MODELS.anthropic.hard : MODELS.anthropic.easy,
+            system,
+            messages: toAnthropicMessages(body.messages),
             registry,
             emit,
             deadlineMs,
+            effort,
           }));
         } else {
-          if (!GOOGLE_KEY) throw new Error('GOOGLE_API_KEY not set');
           ({ tokensIn, tokensOut, model } = await runGemini({
-            apiKey: GOOGLE_KEY,
-            model: pickGeminiModel(body),
-            system: buildSystem(body),
-            messages: toGeminiContents(body),
+            apiKey: GOOGLE_KEY!,
+            model: hard ? MODELS.gemini.hard : MODELS.gemini.easy,
+            system,
+            messages: toGeminiContents(body.messages),
             registry,
             emit,
             deadlineMs,
           }));
         }
 
-        controller.enqueue(sseEncode({ type: 'done', tokensIn, tokensOut, model }));
+        emit({ type: 'done', tokensIn, tokensOut, model });
 
-        // bookkeeping
-        try {
-          await caller.adminClient.rpc('increment_usage' as any, {});
-        } catch {
-          /* best-effort */
-        }
-        await caller.adminClient.from('usage_daily').upsert(
-          {
-            user_id: caller.userId,
-            day: today,
-            cloud_msgs: (usage?.cloud_msgs ?? 0) + 1,
-            tokens_in: tokensIn,
-            tokens_out: tokensOut,
-          },
-          { onConflict: 'user_id,day' },
-        );
+        // bookkeeping (best-effort; the call itself was already reserved)
+        await caller.adminClient
+          .rpc('record_cloud_usage', { p_user: caller.userId, p_tokens_in: tokensIn, p_tokens_out: tokensOut })
+          .then(() => {}, () => {});
       } catch (e) {
-        controller.enqueue(
-          sseEncode({ type: 'error', message: e instanceof Error ? e.message : String(e) }),
-        );
+        emit({ type: 'error', message: e instanceof Error ? e.message : String(e) });
       } finally {
         controller.close();
       }

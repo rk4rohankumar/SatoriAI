@@ -20,8 +20,8 @@ export function createWebSearchTool(apiKey: string, fetchFn: typeof fetch = fetc
 
       const res = await fetchFn('https://api.tavily.com/search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ api_key: apiKey, query, max_results: 5 }),
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+        body: JSON.stringify({ query, max_results: 5 }),
       });
       if (!res.ok) return { success: false, content: `tavily ${res.status}` };
 
