@@ -17,17 +17,19 @@ iOS: no prebuilt binary (Apple requires a paid developer account for distributio
 - **Mobile:** Expo SDK 54, React Native 0.81, TypeScript, expo-router
 - **Local LLM:** `llama.rn` + Gemma 3 4B (Q4_K_M GGUF, ~2.5 GB, downloaded on first run; offline fallback)
 - **Backend:** Supabase — Postgres + pgvector, Auth, Storage, Edge Functions
-- **Cloud LLM:** Claude Haiku 4.5 / Sonnet 4.6, Gemini 2.5 Flash / Pro
-- **Embeddings:** Gemini `text-embedding-004` (768-dim), HNSW cosine index
+- **Cloud LLM:** Claude Haiku 5.5 / Sonnet 5.5, Gemini 2.5 Flash / Pro (tier picked server-side)
+- **Embeddings:** Gemini `gemini-embedding-001` at 768 dims, HNSW cosine index
 
 ## Features
 
 - Email auth (Supabase, RLS-isolated per user)
 - Streaming chat with conversation history
 - Cloud-first routing (`src/llm/router.ts`): explicit choice wins; cloud when consented, on-device Gemma as offline/no-consent fallback (auto-fallback both directions on failure)
-- Library: PDF upload → chunk → embed → pgvector retrieval
+- Library: PDF upload → chunk → embed → pgvector retrieval, run server-side inside `chat-cloud` for every cloud turn once a document is ready (shown as a "Searched library" chip)
 - Agentic web search (Tavily) on cloud chats — model decides when to search; sources shown in-chat
-- Soft daily cap on cloud calls per user
+- Soft daily cap on cloud calls per user (atomic, server-side)
+- Stop button, inline errors with retry, history windowing so long chats never overflow the on-device context
+- Local route keeps working with no network for the current session (history syncs only when online)
 
 ## Run it yourself (devs)
 
@@ -50,6 +52,8 @@ supabase secrets set GOOGLE_API_KEY=AIza...
 supabase functions deploy chat-cloud ingest-doc retrieve
 ```
 
+In the Supabase dashboard → Authentication → URL Configuration, add `satoriai://callback` to **Redirect URLs** so email-confirmation links open the app.
+
 Mobile — `llama.rn` is a native module, so **Expo Go won't work**; build a dev client:
 
 ```bash
@@ -59,6 +63,13 @@ npm run start                                        # then open in the dev clie
 ```
 
 Full walkthrough in [SETUP.md](SETUP.md). Design system in [DESIGN.md](DESIGN.md).
+
+## Checks
+
+```bash
+npm run typecheck && npm test && npm run lint   # mobile
+npm run check:edge && npm run test:edge         # edge functions (needs deno)
+```
 
 ## Project layout
 

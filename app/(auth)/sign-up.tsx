@@ -7,6 +7,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Link } from 'expo-router';
+import * as Linking from 'expo-linking';
 import { useAuth } from '@/src/store/auth';
 import { useTheme } from '@/src/theme';
 import { Button, Input, Text } from '@/src/ui';
@@ -25,7 +26,7 @@ export default function SignUp() {
     setError(null);
     setInfo(null);
     setBusy(true);
-    const { error: err } = await signUp(email.trim(), password);
+    const { error: err } = await signUp(email.trim(), password, Linking.createURL('callback'));
     if (err) setError(err);
     else setInfo('Check your inbox to confirm your email.');
     setBusy(false);

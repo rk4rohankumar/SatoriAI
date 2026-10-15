@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ScrollView, Switch, View } from 'react-native';
+import { Alert, ScrollView, Switch, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '@/src/db/supabase';
 import { useAuth } from '@/src/store/auth';
+import { readCachedConsent, writeCachedConsent } from '@/src/llm/consent';
 import { downloadModel, isModelDownloaded } from '@/src/llm/local';
 import { useTheme } from '@/src/theme';
 import { Button, Surface, Text } from '@/src/ui';
@@ -18,15 +19,30 @@ export default function Settings() {
 
   useEffect(() => {
     (async () => {
-      const { data } = await supabase.from('profiles').select('cloud_consent').single();
-      setConsent(!!data?.cloud_consent);
+      const { data, error } = await supabase.from('profiles').select('cloud_consent').maybeSingle();
+      if (!error && data) {
+        setConsent(!!data.cloud_consent);
+        void writeCachedConsent(!!data.cloud_consent);
+      } else {
+        setConsent((await readCachedConsent()) ?? false);
+      }
       setModelReady(await isModelDownloaded());
     })();
   }, []);
 
   const toggleConsent = async (v: boolean) => {
+    const prev = consent;
     setConsent(v);
-    await supabase.from('profiles').update({ cloud_consent: v }).eq('id', user?.id ?? '');
+    const { error } = await supabase
+      .from('profiles')
+      .update({ cloud_consent: v })
+      .eq('id', user?.id ?? '');
+    if (error) {
+      setConsent(prev);
+      Alert.alert('Could not save', error.message);
+      return;
+    }
+    void writeCachedConsent(v);
   };
 
   const startDownload = async () => {
@@ -34,6 +50,8 @@ export default function Settings() {
     try {
       await downloadModel((p) => setDlPct(p.pct));
       setModelReady(true);
+    } catch (e) {
+      Alert.alert('Download failed', e instanceof Error ? e.message : String(e));
     } finally {
       setDlPct(null);
     }

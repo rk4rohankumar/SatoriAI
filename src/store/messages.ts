@@ -9,6 +9,8 @@ type State = {
   byConv: Record<string, Message[]>;
   streaming: Record<string, string>; // partial assistant text per conversation
   streamingTool: Record<string, ToolEventRecord | null>; // in-flight tool call per conversation
+  status: Record<string, string | null>; // transient progress note ("Loading local model…")
+  errors: Record<string, string | null>; // last send failure; shown inline, never persisted
   loading: Record<string, boolean>;
 
   load: (conversationId: string) => Promise<void>;
@@ -16,6 +18,8 @@ type State = {
   setStreaming: (conversationId: string, text: string) => void;
   clearStreaming: (conversationId: string) => void;
   setStreamingTool: (conversationId: string, t: ToolEventRecord | null) => void;
+  setStatus: (conversationId: string, text: string | null) => void;
+  setError: (conversationId: string, message: string | null) => void;
   subscribe: (conversationId: string) => () => void;
 };
 
@@ -23,6 +27,8 @@ export const useMessages = create<State>((set) => ({
   byConv: {},
   streaming: {},
   streamingTool: {},
+  status: {},
+  errors: {},
   loading: {},
 
   load: async (conversationId) => {
@@ -62,11 +68,21 @@ export const useMessages = create<State>((set) => ({
     set((s) => {
       const next = { ...s.streaming };
       delete next[conversationId];
-      return { streaming: next, streamingTool: { ...s.streamingTool, [conversationId]: null } };
+      return {
+        streaming: next,
+        streamingTool: { ...s.streamingTool, [conversationId]: null },
+        status: { ...s.status, [conversationId]: null },
+      };
     }),
 
   setStreamingTool: (conversationId, t) =>
     set((s) => ({ streamingTool: { ...s.streamingTool, [conversationId]: t } })),
+
+  setStatus: (conversationId, text) =>
+    set((s) => ({ status: { ...s.status, [conversationId]: text } })),
+
+  setError: (conversationId, message) =>
+    set((s) => ({ errors: { ...s.errors, [conversationId]: message } })),
 
   subscribe: (conversationId) => {
     const ch = supabase

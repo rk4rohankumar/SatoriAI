@@ -5,22 +5,24 @@ import { IconButton } from '@/src/ui';
 
 type Props = {
   onSend: (text: string) => void;
-  disabled?: boolean;
+  /** Shown while a reply is in flight; the send button becomes a stop button. */
+  onStop?: () => void;
+  busy?: boolean;
   placeholder?: string;
 };
 
-export function Composer({ onSend, disabled, placeholder = 'Ask anything' }: Props) {
+export function Composer({ onSend, onStop, busy, placeholder = 'Ask anything' }: Props) {
   const { c, r, s, t } = useTheme();
   const [text, setText] = useState('');
 
   const submit = () => {
     const tt = text.trim();
-    if (!tt || disabled) return;
+    if (!tt || busy) return;
     onSend(tt);
     setText('');
   };
 
-  const canSend = !!text.trim() && !disabled;
+  const canSend = !!text.trim() && !busy;
 
   return (
     <View
@@ -52,22 +54,32 @@ export function Composer({ onSend, disabled, placeholder = 'Ask anything' }: Pro
           placeholder={placeholder}
           placeholderTextColor={c.fgSubtle}
           multiline
-          editable={!disabled}
           style={[
             t.body,
             { color: c.fg, minHeight: 24, maxHeight: 140, padding: 0 },
           ]}
         />
       </View>
-      <IconButton
-        icon="arrow.up"
-        accessibilityLabel="Send message"
-        variant="primary"
-        size={44}
-        iconSize={20}
-        disabled={!canSend}
-        onPress={submit}
-      />
+      {busy && onStop ? (
+        <IconButton
+          icon="stop.fill"
+          accessibilityLabel="Stop generating"
+          variant="soft"
+          size={44}
+          iconSize={20}
+          onPress={onStop}
+        />
+      ) : (
+        <IconButton
+          icon="arrow.up"
+          accessibilityLabel="Send message"
+          variant="primary"
+          size={44}
+          iconSize={20}
+          disabled={!canSend}
+          onPress={submit}
+        />
+      )}
     </View>
   );
 }

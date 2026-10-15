@@ -19,6 +19,8 @@ export type StreamEvent =
   | { type: 'token'; text: string }
   | { type: 'done'; tokensIn?: number; tokensOut?: number; model?: string }
   | { type: 'error'; message: string }
+  /** Transient progress note (e.g. "Loading local model…"); never persisted. */
+  | { type: 'status'; text: string }
   | ToolCallEvent
   | ToolResultEvent;
 
@@ -27,6 +29,7 @@ export type StreamHandler = (e: StreamEvent) => void;
 /** Client-side record of a single tool invocation's lifecycle, for UI + persistence. */
 export type ToolEventRecord = {
   id: string;
+  /** `web_search` (Tavily) or `library_search` (server-side RAG over the user's docs). */
   name: string;
   query: string;
   status: 'running' | 'done' | 'error' | 'interrupted';
@@ -41,8 +44,8 @@ export type LLMRoute = 'local' | 'cloud';
 export type ChatRequest = {
   messages: ChatMessage[];
   conversationId: string;
-  /** Pre-retrieved RAG chunks (already top-k by retrieve fn). */
-  ragContext?: string;
+  /** Ask the server to retrieve from the user's library (cloud route only). */
+  useLibrary?: boolean;
   /** User-explicit override; otherwise router decides. */
   preferredRoute?: LLMRoute;
   /** Cloud provider hint when route resolves to cloud. */

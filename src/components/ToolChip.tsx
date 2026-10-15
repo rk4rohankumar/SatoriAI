@@ -9,12 +9,17 @@ type Props = {
   event: ToolEventRecord;
 };
 
+const isLibrary = (event: ToolEventRecord) => event.name === 'library_search';
+const isHttp = (url: string) => /^https?:/.test(url);
+
 function summaryText(event: ToolEventRecord): string {
   const count = event.count ?? event.results?.length ?? 0;
   const domains = event.domains ?? [];
-  if (domains.length === 0) return `Searched web · ${count} sources`;
-  if (domains.length === 1) return `Searched web · ${count} sources (${domains[0]}…)`;
-  return `Searched web · ${count} sources (${domains[0]}, ${domains[1]}…)`;
+  const what = isLibrary(event) ? 'library' : 'web';
+  const unit = isLibrary(event) ? 'passages' : 'sources';
+  if (domains.length === 0) return `Searched ${what} · ${count} ${unit}`;
+  if (domains.length === 1) return `Searched ${what} · ${count} ${unit} (${domains[0]}…)`;
+  return `Searched ${what} · ${count} ${unit} (${domains[0]}, ${domains[1]}…)`;
 }
 
 /** Chip rendering the live/finished state of a single web-search tool call. */
@@ -27,7 +32,7 @@ export function ToolChip({ event }: Props) {
   const isError = event.status === 'error';
 
   const label = isRunning
-    ? `Searching: ${event.query}`
+    ? `${isLibrary(event) ? 'Searching library' : 'Searching'}: ${event.query}`
     : isDone
       ? summaryText(event)
       : isError
@@ -40,7 +45,7 @@ export function ToolChip({ event }: Props) {
     <View style={{ marginBottom: s['2'] }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Web search: ${event.query}`}
+        accessibilityLabel={`${isLibrary(event) ? 'Library' : 'Web'} search: ${event.query}`}
         accessibilityState={{ expanded, disabled: !canExpand }}
         disabled={!canExpand}
         onPress={() => setExpanded((e) => !e)}
@@ -73,11 +78,12 @@ export function ToolChip({ event }: Props) {
             gap: s['1'],
           }}
         >
-          {event.results!.map((result) => (
+          {event.results!.map((result, i) => (
             <Pressable
-              key={result.url}
-              accessibilityRole="link"
+              key={`${result.url}-${i}`}
+              accessibilityRole={isHttp(result.url) ? 'link' : 'text'}
               accessibilityLabel={result.title}
+              disabled={!isHttp(result.url)}
               onPress={() => {
                 WebBrowser.openBrowserAsync(result.url).catch(() => {});
               }}
@@ -86,9 +92,11 @@ export function ToolChip({ event }: Props) {
               <Text variant="meta" style={{ color: c.fg }} numberOfLines={1}>
                 {result.title}
               </Text>
-              <Text variant="micro" color="fgSubtle" numberOfLines={1} style={{ textTransform: 'none' }}>
-                {result.url}
-              </Text>
+              {isHttp(result.url) && (
+                <Text variant="micro" color="fgSubtle" numberOfLines={1} style={{ textTransform: 'none' }}>
+                  {result.url}
+                </Text>
+              )}
             </Pressable>
           ))}
         </View>

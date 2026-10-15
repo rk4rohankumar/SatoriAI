@@ -16,11 +16,8 @@ const DEFAULT_PROVIDER: 'anthropic' | 'gemini' =
  * falls back to parsing the complete SSE text after the fact (no live
  * tokens, but correct final result).
  *
- * Edge Function is responsible for picking provider (Anthropic / Gemini),
- * managing keys, and emitting normalized events:
- *   data: {"type":"token","text":"..."}
- *   data: {"type":"tool_call"/"tool_result",...}
- *   data: {"type":"done","tokensIn":..,"tokensOut":..,"model":".."}
+ * The server owns the system prompt, model tier and retrieval. The client
+ * only sends the user/assistant turns plus `use_library`.
  */
 export const cloudProvider: LLMProvider = {
   async chat(req: ChatRequest, onEvent: StreamHandler) {
@@ -45,19 +42,27 @@ export const cloudProvider: LLMProvider = {
         },
         body: JSON.stringify({
           conversation_id: req.conversationId,
-          messages: req.messages,
-          rag_context: req.ragContext ?? null,
+          messages: req.messages.filter((m) => m.role !== 'system'),
           provider: req.cloudProvider ?? DEFAULT_PROVIDER,
+          use_library: req.useLibrary ?? false,
         }),
       });
     } catch (e) {
+      if (req.signal?.aborted) return;
       onEvent({ type: 'error', message: e instanceof Error ? e.message : String(e) });
       return;
     }
 
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      onEvent({ type: 'error', message: `cloud ${res.status}: ${text || 'no body'}` });
+      let detail = text || 'no body';
+      try {
+        const j = JSON.parse(text);
+        if (typeof j?.error === 'string') detail = j.error;
+      } catch {
+        /* plain text */
+      }
+      onEvent({ type: 'error', message: `cloud ${res.status}: ${detail}` });
       return;
     }
 
@@ -77,6 +82,7 @@ export const cloudProvider: LLMProvider = {
         feedSse('', text, onEvent);
       }
     } catch (e) {
+      if (req.signal?.aborted) return;
       onEvent({ type: 'error', message: e instanceof Error ? e.message : String(e) });
     }
   },

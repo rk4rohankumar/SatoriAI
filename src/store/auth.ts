@@ -8,7 +8,7 @@ type AuthState = {
   loading: boolean;
   init: () => Promise<void>;
   signIn: (email: string, password: string) => Promise<{ error: string | null }>;
-  signUp: (email: string, password: string) => Promise<{ error: string | null }>;
+  signUp: (email: string, password: string, emailRedirectTo?: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
 };
 
@@ -31,8 +31,12 @@ export const useAuth = create<AuthState>((set) => ({
     return { error: error?.message ?? null };
   },
 
-  signUp: async (email, password) => {
-    const { error } = await supabase.auth.signUp({ email, password });
+  signUp: async (email, password, emailRedirectTo) => {
+    const { error } = await supabase.auth.signUp({
+      email,
+      password,
+      options: emailRedirectTo ? { emailRedirectTo } : undefined,
+    });
     return { error: error?.message ?? null };
   },
 

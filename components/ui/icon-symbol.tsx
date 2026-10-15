@@ -26,6 +26,8 @@ const MAPPING = {
   'arrow.up': 'arrow-upward',
   'cloud.fill': 'cloud',
   'iphone': 'phone-iphone',
+  'stop.fill': 'stop',
+  'arrow.clockwise': 'refresh',
 } as IconMapping;
 
 /**

@@ -1,7 +1,5 @@
-import { useEffect } from 'react';
 import { Pressable, View } from 'react-native';
 import Animated, { FadeInUp } from 'react-native-reanimated';
-import * as Haptics from 'expo-haptics';
 import * as WebBrowser from 'expo-web-browser';
 import { MarkdownBody } from '@/src/components/MarkdownBody';
 import { matchCitedSources } from '@/src/components/sources';
@@ -15,8 +13,6 @@ type Props = {
   content: string;
   route?: 'local' | 'cloud' | null;
   model?: string | null;
-  /** When true, plays a subtle haptic on first mount of an assistant bubble (final response). */
-  hapticOnMount?: boolean;
   animateEntrance?: boolean;
   /** Web-search (and other tool) activity attached to this assistant message, if any. */
   toolEvents?: ToolEventRecord[] | null;
@@ -32,7 +28,6 @@ export function MessageBubble({
   content,
   route,
   model,
-  hapticOnMount,
   animateEntrance = true,
   toolEvents,
   markdown = true,
@@ -47,12 +42,6 @@ export function MessageBubble({
           toolEvents.flatMap((t) => t.results ?? []),
         ).slice(0, 3)
       : [];
-
-  useEffect(() => {
-    if (hapticOnMount) {
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-    }
-  }, [hapticOnMount]);
 
   const Wrapper = animateEntrance ? Animated.View : View;
   const wrapperProps = animateEntrance ? { entering: FadeInUp.duration(220) } : {};
@@ -134,6 +123,7 @@ export function MessageBubble({
                 key={src.url}
                 accessibilityRole="link"
                 accessibilityLabel={src.title}
+                disabled={!/^https?:/.test(src.url)}
                 onPress={() => {
                   WebBrowser.openBrowserAsync(src.url).catch(() => {});
                 }}

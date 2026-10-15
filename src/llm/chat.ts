@@ -2,26 +2,55 @@ import { supabase } from '@/src/db/supabase';
 import { useMessages } from '@/src/store/messages';
 import type { Message } from '@/src/store/messages';
 import { cloudProvider } from './cloud';
-import { isModelDownloaded, localProvider } from './local';
+import { loadConsent } from './consent';
+import { windowHistory } from './history';
+import { uuidv4 } from './ids';
+import { LOCAL_N_CTX, isModelDownloaded, localProvider } from './local';
 import { decideRoute } from './router';
 import type { ChatMessage, ChatRequest, LLMRoute, StreamEvent, ToolEventRecord } from './types';
 
-const SYSTEM_PROMPT =
+/** Local-only. The cloud system prompt lives in the chat-cloud Edge Function. */
+const LOCAL_SYSTEM_PROMPT =
   'You are SatoriAI, a concise assistant. Answer directly. Use markdown sparingly.';
+
+// ~3.5 chars/token for English; leave room for the reply + template overhead.
+const LOCAL_MAX_CHARS = Math.floor((LOCAL_N_CTX - 1024) * 3.5);
+// Server rejects conversations above 120k chars; stay comfortably under.
+const CLOUD_MAX_CHARS = 100_000;
 
 export type SendOptions = {
   preferredRoute?: LLMRoute;
   cloudProvider?: 'anthropic' | 'gemini';
-  ragContext?: string;
+  /** Let the server retrieve from the user's library (default on). */
+  useLibrary?: boolean;
+  signal?: AbortSignal;
 };
+
+type NewMessage = Omit<Message, 'id' | 'created_at'>;
+
+/**
+ * Insert a message row. When the network is down (offline local chat) the
+ * insert fails; the row is still returned with a client-generated id so the
+ * conversation keeps working for this session. It is simply not synced.
+ */
+async function persistMessage(row: NewMessage): Promise<Message> {
+  try {
+    const { data, error } = await supabase.from('messages').insert(row).select().single();
+    if (!error && data) return data as Message;
+  } catch {
+    /* fall through */
+  }
+  return { ...row, id: uuidv4(), created_at: new Date().toISOString() } as Message;
+}
 
 /**
  * Orchestrates a single user → assistant turn.
  *
- *  1. Persist user message (Postgres insert)
- *  2. Resolve route (local if model ready, else cloud if consented)
+ *  1. Persist user message (best-effort)
+ *  2. Resolve route (cloud when consented, else local; runtime fallbacks)
  *  3. Stream tokens into messages store (transient `streaming` state)
  *  4. On done, persist assistant message with route/model/tokens
+ *     (errors are shown inline and never written as assistant turns)
  */
 export async function sendMessage(
   conversationId: string,
@@ -29,70 +58,81 @@ export async function sendMessage(
   opts: SendOptions = {},
 ) {
   const ms = useMessages.getState();
+  ms.setError(conversationId, null);
+  const userId = await requireUserId();
 
-  // 1. user message
-  const { data: u } = await supabase.auth.getUser();
-  if (!u.user) throw new Error('Not signed in');
+  const userMsg = await persistMessage({
+    conversation_id: conversationId,
+    user_id: userId,
+    role: 'user',
+    content: text,
+    route: null,
+    model: null,
+    tokens_in: null,
+    tokens_out: null,
+    tool_events: null,
+  });
+  ms.appendLocal(userMsg);
 
-  const { data: userMsg, error: userErr } = await supabase
-    .from('messages')
-    .insert({
-      conversation_id: conversationId,
-      user_id: u.user.id,
-      role: 'user',
-      content: text,
-    })
-    .select()
-    .single();
-  if (userErr) throw userErr;
-  if (userMsg) ms.appendLocal(userMsg as Message);
+  await generateReply(conversationId, userId, opts);
+}
 
-  // 2. build chat history for the LLM — drop error placeholders that were
-  // persisted as assistant turns; they poison the model's context.
-  // Re-read store state: `ms` is the snapshot from before appendLocal, so
-  // building from it would omit the message the user just sent (the model
-  // would answer the PREVIOUS turn — or 400 on an empty first turn).
-  const isErrorTurn = (m: Message) =>
-    m.role === 'assistant' &&
-    /^(Local error:|Cloud error:|Cloud failed:|\(no response\)|I can't answer yet)/.test(
-      m.content,
-    );
-  let history = (useMessages.getState().byConv[conversationId] ?? [])
-    .filter((m) => !isErrorTurn(m))
-    .map<ChatMessage>((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
-  // Belt and braces: the current user message must be the last turn.
-  if (history.length === 0 || history[history.length - 1].content !== text) {
-    history = [...history, { role: 'user', content: text }];
-  }
-  const llmMessages: ChatMessage[] = [
-    { role: 'system', content: SYSTEM_PROMPT },
-    ...history,
-  ];
+/**
+ * Re-run generation for the last user turn already in the store (after a
+ * failure or a stop). Does not insert a new user row.
+ */
+export async function regenerate(conversationId: string, opts: SendOptions = {}) {
+  const ms = useMessages.getState();
+  const last = (ms.byConv[conversationId] ?? []).at(-1);
+  if (!last || last.role !== 'user') return;
+  ms.setError(conversationId, null);
+  const userId = await requireUserId();
+  await generateReply(conversationId, userId, opts);
+}
 
-  // 3. read consent + model status to pick a route
-  const [{ data: profile }, modelReady] = await Promise.all([
-    supabase.from('profiles').select('cloud_consent').eq('id', u.user.id).single(),
-    isModelDownloaded(),
-  ]);
-  const cloudConsent = !!profile?.cloud_consent;
+async function requireUserId(): Promise<string> {
+  // getSession() is local (no network round-trip), unlike getUser().
+  const { data: sessionData } = await supabase.auth.getSession();
+  const user = sessionData.session?.user;
+  if (!user) throw new Error('Not signed in');
+  return user.id;
+}
 
-  const req: ChatRequest = {
-    messages: llmMessages,
+async function generateReply(conversationId: string, userId: string, opts: SendOptions) {
+  const ms = useMessages.getState();
+
+  // history: read the live store (caller may have just appended)
+  const stored = useMessages.getState().byConv[conversationId] ?? [];
+  const history = stored.map<ChatMessage>((m) => ({ role: m.role, content: m.content }));
+  const lastUser = history.at(-1);
+  if (!lastUser || lastUser.role !== 'user') throw new Error('Nothing to answer');
+  const text = lastUser.content;
+
+  // consent + model status → route
+  const [cloudConsent, modelReady] = await Promise.all([loadConsent(userId), isModelDownloaded()]);
+
+  const baseReq: Omit<ChatRequest, 'messages'> = {
     conversationId,
     preferredRoute: opts.preferredRoute,
     cloudProvider: opts.cloudProvider,
-    ragContext: opts.ragContext,
+    useLibrary: opts.useLibrary ?? true,
+    signal: opts.signal,
   };
+  const requestFor = (route: LLMRoute): ChatRequest =>
+    route === 'cloud'
+      ? { ...baseReq, messages: windowHistory(history, CLOUD_MAX_CHARS) }
+      : {
+          ...baseReq,
+          messages: [
+            { role: 'system', content: LOCAL_SYSTEM_PROMPT },
+            ...windowHistory(history, LOCAL_MAX_CHARS),
+          ],
+        };
 
-  let route: LLMRoute = decideRoute(req, { cloudConsent });
+  let route: LLMRoute = decideRoute({ ...baseReq, messages: history }, { cloudConsent });
   if (route === 'local' && !modelReady) {
     route = cloudConsent ? 'cloud' : 'local'; // will surface user-friendly error if not consented
   }
-
-  const provider = route === 'cloud' ? cloudProvider : localProvider;
 
   let acc = '';
   let model: string | undefined;
@@ -111,6 +151,8 @@ export async function sendMessage(
       tokensOut = e.tokensOut;
     } else if (e.type === 'error') {
       lastError = e.message;
+    } else if (e.type === 'status') {
+      ms.setStatus(conversationId, e.text);
     } else if (e.type === 'tool_call') {
       const rec: ToolEventRecord = { id: e.id, name: e.name, query: e.query, status: 'running' };
       toolEvents.push(rec);
@@ -128,32 +170,30 @@ export async function sendMessage(
     }
   };
 
-  await provider.chat(req, onEvent);
-
-  // If local failed and cloud is allowed, retry once on cloud
-  if (lastError && route === 'local' && cloudConsent) {
-    lastError = null;
-    acc = '';
-    toolEvents.length = 0;
-    ms.setStreaming(conversationId, '');
-    route = 'cloud';
-    await cloudProvider.chat(req, onEvent);
-  }
-
-  // If cloud failed (offline, provider error) and the local model is ready,
-  // retry once on-device so the app degrades instead of erroring.
-  if (lastError && route === 'cloud' && modelReady) {
+  const resetForRetry = () => {
     lastError = null;
     acc = '';
     toolEvents.length = 0;
     ms.setStreamingTool(conversationId, null);
     ms.setStreaming(conversationId, '');
-    route = 'local';
-    await localProvider.chat(req, onEvent);
+  };
+  const aborted = () => !!opts.signal?.aborted;
+
+  await (route === 'cloud' ? cloudProvider : localProvider).chat(requestFor(route), onEvent);
+
+  // If local failed and cloud is allowed, retry once on cloud
+  if (lastError && !aborted() && route === 'local' && cloudConsent) {
+    resetForRetry();
+    route = 'cloud';
+    await cloudProvider.chat(requestFor(route), onEvent);
   }
 
-  if (lastError && !acc) {
-    acc = friendlyError(lastError, { route, modelReady, cloudConsent });
+  // If cloud failed (offline, provider error) and the local model is ready,
+  // retry once on-device so the app degrades instead of erroring.
+  if (lastError && !aborted() && route === 'cloud' && modelReady) {
+    resetForRetry();
+    route = 'local';
+    await localProvider.chat(requestFor(route), onEvent);
   }
 
   ms.clearStreaming(conversationId);
@@ -163,34 +203,42 @@ export async function sendMessage(
     if (rec.status === 'running') rec.status = 'interrupted';
   }
 
-  // 4. persist assistant message
-  const { data: asstMsg } = await supabase
-    .from('messages')
-    .insert({
-      conversation_id: conversationId,
-      user_id: u.user.id,
-      role: 'assistant',
-      content: acc || '(no response)',
-      route,
-      model: model ?? null,
-      tokens_in: tokensIn ?? null,
-      tokens_out: tokensOut ?? null,
-      tool_events: toolEvents.length ? toolEvents : null,
-    })
-    .select()
-    .single();
-  if (asstMsg) ms.appendLocal(asstMsg as Message);
+  if (!acc) {
+    if (lastError) {
+      ms.setError(conversationId, friendlyError(lastError, { route, modelReady, cloudConsent }));
+    } else if (!aborted()) {
+      ms.setError(conversationId, 'No response. Try again.');
+    }
+    return;
+  }
 
-  // bump conversation updated_at + autotitle if first turn
-  const existing = ms.byConv[conversationId] ?? [];
-  if (existing.filter((m) => m.role === 'user').length <= 1) {
-    const title = text.slice(0, 50);
-    await supabase.from('conversations').update({ title }).eq('id', conversationId);
-  } else {
-    await supabase
-      .from('conversations')
-      .update({ updated_at: new Date().toISOString() })
-      .eq('id', conversationId);
+  // persist assistant message (best-effort; partial text is kept on stop)
+  const asstMsg = await persistMessage({
+    conversation_id: conversationId,
+    user_id: userId,
+    role: 'assistant',
+    content: acc,
+    route,
+    model: model ?? null,
+    tokens_in: tokensIn ?? null,
+    tokens_out: tokensOut ?? null,
+    tool_events: toolEvents.length ? toolEvents : null,
+  });
+  ms.appendLocal(asstMsg);
+
+  // bump conversation updated_at + autotitle if first turn (best-effort)
+  try {
+    const existing = useMessages.getState().byConv[conversationId] ?? [];
+    if (existing.filter((m) => m.role === 'user').length <= 1) {
+      await supabase.from('conversations').update({ title: text.slice(0, 50) }).eq('id', conversationId);
+    } else {
+      await supabase
+        .from('conversations')
+        .update({ updated_at: new Date().toISOString() })
+        .eq('id', conversationId);
+    }
+  } catch {
+    /* offline */
   }
 }
 
